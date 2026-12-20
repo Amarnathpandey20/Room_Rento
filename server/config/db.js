@@ -2,10 +2,22 @@ const dns = require('node:dns');
 const mongoose = require('mongoose');
 const { seedIfEmpty } = require('../seed/seedData');
 
-let isConnected = false;
+const globalCache = globalThis.__roomiefindMongoCache || {
+  conn: null,
+  promise: null,
+  seeded: false
+};
+globalThis.__roomiefindMongoCache = globalCache;
 
 async function connectDB(uriOverride) {
-  if (isConnected && mongoose.connection.readyState === 1) {
+  const hasOverride = Boolean(uriOverride);
+
+  if (!hasOverride && globalCache.promise) {
+    return globalCache.promise;
+  }
+
+  if (!hasOverride && mongoose.connection.readyState === 1 && globalCache.seeded) {
+    globalCache.conn = mongoose.connection;
     return mongoose.connection;
   }
 
@@ -23,19 +35,47 @@ async function connectDB(uriOverride) {
     }
   }
 
-  try {
-    const conn = await mongoose.connect(mongoUri, {
-      serverSelectionTimeoutMS: 10000
-    });
-    isConnected = true;
-    console.log(`✅ MongoDB connected: ${conn.connection.host}/${conn.connection.name}`);
-    await seedIfEmpty();
-    return conn.connection;
-  } catch (err) {
-    console.error('❌ MongoDB connection error:', err.message);
-    console.error('   Ensure MongoDB (mongod) is running or set MONGODB_URI in server/.env');
-    throw err;
+  const connectPromise = (async () => {
+    try {
+      const conn =
+        !hasOverride && mongoose.connection.readyState === 1
+          ? { connection: mongoose.connection }
+          : await mongoose.connect(mongoUri, {
+              serverSelectionTimeoutMS: 10000,
+              maxPoolSize: 10
+            });
+
+      if (hasOverride || !globalCache.seeded) {
+        console.log(`✅ MongoDB connected: ${conn.connection.host}/${conn.connection.name}`);
+        await seedIfEmpty();
+        if (!hasOverride) {
+          globalCache.seeded = true;
+        }
+      }
+
+      if (!hasOverride) {
+        globalCache.conn = conn.connection;
+      }
+      return conn.connection;
+    } catch (err) {
+      if (!hasOverride) {
+        globalCache.conn = null;
+      }
+      console.error('❌ MongoDB connection error:', err.message);
+      console.error('   Ensure MongoDB (mongod) is running or set MONGODB_URI in server/.env');
+      throw err;
+    } finally {
+      if (!hasOverride && globalCache.promise === connectPromise) {
+        globalCache.promise = null;
+      }
+    }
+  })();
+
+  if (!hasOverride) {
+    globalCache.promise = connectPromise;
   }
+
+  return connectPromise;
 }
 
 module.exports = { connectDB };

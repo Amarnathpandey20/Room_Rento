@@ -7,12 +7,6 @@ const { UPLOADS_DIR } = require('../utils/fileCleanup');
 
 const router = express.Router();
 
-try {
-  fs.mkdirSync(UPLOADS_DIR, { recursive: true });
-} catch {
-  // Ignore if directory already exists or is read-only during static analysis
-}
-
 const ALLOWED_IMAGE_EXTENSIONS = new Set([
   '.jpg',
   '.jpeg',
@@ -35,8 +29,12 @@ const ALLOWED_IMAGE_EXTENSIONS = new Set([
 
 const storage = multer.diskStorage({
   destination: (_req, _file, cb) => {
-    fs.mkdirSync(UPLOADS_DIR, { recursive: true });
-    cb(null, UPLOADS_DIR);
+    try {
+      fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+      cb(null, UPLOADS_DIR);
+    } catch (err) {
+      cb(err);
+    }
   },
   filename: (_req, file, cb) => {
     const ext = path.extname(file.originalname || '').toLowerCase() || '.jpg';

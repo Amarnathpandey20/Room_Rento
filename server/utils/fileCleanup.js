@@ -2,7 +2,9 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const Listing = require('../models/Listing');
 
-const UPLOADS_DIR = process.env.VERCEL
+const IS_VERCEL = Boolean(process.env.VERCEL || process.env.VERCEL_ENV);
+
+const UPLOADS_DIR = IS_VERCEL
   ? path.resolve('/tmp', 'uploads')
   : path.resolve(__dirname, '..', 'uploads');
 
@@ -43,6 +45,7 @@ async function deleteUnreferencedUploads(imageUrls = [], excludeListingIds = [])
 }
 
 module.exports = {
+  IS_VERCEL,
   UPLOADS_DIR,
   deleteUnreferencedUploads
 };

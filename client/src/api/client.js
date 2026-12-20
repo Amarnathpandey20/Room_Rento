@@ -74,7 +74,7 @@ export async function apiFetch(url, options = {}) {
       body
     });
   } catch {
-    throw new Error('Cannot connect to backend server. Ensure Express API is running on port 3000.');
+    throw new Error('Unable to reach the backend server. Please check your connection and try again.');
   }
 
   const contentType = response.headers.get('content-type') || '';

@@ -15,13 +15,38 @@ const messageRoutes = require('./routes/messages');
 const adminRoutes = require('./routes/admin');
 const reviewRoutes = require('./routes/reviews');
 const uploadRoutes = require('./routes/uploads');
-const { UPLOADS_DIR } = require('./utils/fileCleanup');
+const { UPLOADS_DIR, IS_VERCEL } = require('./utils/fileCleanup');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 
+const configuredOrigins = (process.env.ALLOWED_ORIGINS || '')
+  .split(',')
+  .map((o) => o.trim())
+  .filter(Boolean);
+
+const corsOptions = {
+  origin: (origin, callback) => {
+    if (!origin) return callback(null, true);
+    if (configuredOrigins.length > 0) {
+      const allowed =
+        configuredOrigins.includes(origin) ||
+        /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin) ||
+        (process.env.VERCEL_URL && origin === `https://${process.env.VERCEL_URL}`) ||
+        /^https:\/\/[a-z0-9-]+\.vercel\.app$/i.test(origin);
+      return allowed
+        ? callback(null, true)
+        : callback(new Error('Origin not allowed by CORS'));
+    }
+    return callback(null, true);
+  },
+  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization'],
+  credentials: true
+};
+
 // Middleware
-app.use(cors());
+app.use(cors(corsOptions));
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
@@ -32,12 +57,10 @@ app.use((req, _res, next) => {
   next();
 });
 
-// Ensure MongoDB connection for serverless or lazy contexts
+// Ensure MongoDB connection is established and cached before any API route runs
 app.use('/api', async (_req, _res, next) => {
   try {
-    if (mongoose.connection.readyState !== 1) {
-      await connectDB();
-    }
+    await connectDB();
     return next();
   } catch (err) {
     return next(err);
@@ -54,11 +77,14 @@ app.use('/api/admin', adminRoutes);
 app.use('/api/reviews', reviewRoutes);
 app.use('/api/uploads', uploadRoutes);
 
-// Serve uploaded room photos with safe headers (prevent inline SVG script execution)
-try {
-  fs.mkdirSync(UPLOADS_DIR, { recursive: true });
-} catch {
-  // Ignore if read-only in serverless bundle phase
+// Serve uploaded room photos with safe headers (prevent inline SVG script execution).
+// Avoid creating directories at startup in Vercel's read-only filesystem; /tmp/uploads is created lazily on upload.
+if (!IS_VERCEL) {
+  try {
+    fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+  } catch {
+    // Ignore if filesystem is read-only
+  }
 }
 app.use(
   '/uploads',
@@ -93,9 +119,9 @@ app.use('/api', (req, res) => {
   });
 });
 
-// Serve built React frontend in production (or when client/dist exists)
+// Serve built React frontend in non-Vercel production (or when client/dist exists locally)
 const clientDistPath = path.join(__dirname, '..', 'client', 'dist');
-if (fs.existsSync(clientDistPath)) {
+if (!IS_VERCEL && fs.existsSync(clientDistPath)) {
   app.use(express.static(clientDistPath));
   app.get('*', (_req, res) => {
     res.sendFile(path.join(clientDistPath, 'index.html'));
@@ -122,7 +148,7 @@ app.use((err, _req, res, _next) => {
   });
 });
 
-if (process.env.NODE_ENV !== 'production') {
+if (!process.env.VERCEL && process.env.NODE_ENV !== 'production') {
   if (require.main === module) {
     connectDB()
       .then(() => {
