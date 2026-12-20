@@ -1,31 +1,26 @@
 {
-  "name": "roome_find",
-  "version": "1.0.0",
-  "description": "",
-  "main": "server.js",
+  "name": "roomiefind-mern",
+  "version": "2.0.0",
+  "private": true,
+  "description": "RoomieFind - MERN Full-Stack Room & Flatmate Finder",
+  "workspaces": [
+    "server",
+    "client"
+  ],
   "scripts": {
-    "start": "node server.js",
-    "dev": "node --watch server.js"
+    "dev": "concurrently -n API,WEB -c green,cyan \"npm --workspace=server run dev\" \"npm --workspace=client run dev\"",
+    "server": "npm --workspace=server run dev",
+    "client": "npm --workspace=client run dev",
+    "build": "npm --workspace=client run build",
+    "start": "npm --workspace=server start",
+    "seed": "npm --workspace=server run seed",
+    "seed:reset": "npm --workspace=server run seed:reset",
+    "install:all": "npm install"
   },
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/Amarnathpandey20/Roome_Find.git"
-  },
-  "keywords": [],
-  "author": "",
-  "license": "ISC",
-  "type": "commonjs",
-  "bugs": {
-    "url": "https://github.com/Amarnathpandey20/Roome_Find/issues"
-  },
-  "homepage": "https://github.com/Amarnathpandey20/Roome_Find#readme",
-  "dependencies": {
-    "bcryptjs": "^3.0.3",
-    "cors": "^2.8.6",
-    "express": "^5.3.0",
-    "jsonwebtoken": "^9.0.3"
+  "devDependencies": {
+    "concurrently": "^9.1.2"
   },
   "engines": {
-    "node": "22.x"
+    "node": ">=20.0.0"
   }
 }

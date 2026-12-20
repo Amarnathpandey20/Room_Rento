@@ -1,258 +1,417 @@
 const express = require('express');
-const db = require('../db');
-const { requireAuth, optionalAuth } = require('../middleware/auth');
+const mongoose = require('mongoose');
+const Listing = require('../models/Listing');
+const SavedListing = require('../models/SavedListing');
+const Booking = require('../models/Booking');
+const Message = require('../models/Message');
+const Review = require('../models/Review');
+const User = require('../models/User');
+const { requireAuth, optionalAuth, asyncHandler } = require('../middleware/auth');
+const { deleteUnreferencedUploads } = require('../utils/fileCleanup');
 
 const router = express.Router();
 
-function formatListing(row, currentUserId = null) {
-  if (!row) return null;
+function isValidImageUrl(url) {
+  if (typeof url !== 'string') return false;
+  const trimmed = url.trim();
+  return /^https?:\/\/.+/i.test(trimmed) || /^\/uploads\/[^/]+$/.test(trimmed);
+}
 
-  let rules = [];
-  let amenities = [];
-  let images = [];
+function escapeRegex(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
 
-  try {
-    rules = row.rules ? JSON.parse(row.rules) : [];
-  } catch (e) {
-    rules = [];
-  }
-
-  try {
-    amenities = row.amenities ? JSON.parse(row.amenities) : [];
-  } catch (e) {
-    amenities = [];
-  }
-
-  try {
-    images = row.images ? JSON.parse(row.images) : [];
-  } catch (e) {
-    images = [];
-  }
-
-  let isSaved = false;
-  if (currentUserId) {
-    const saved = db.prepare('SELECT id FROM saved_listings WHERE user_id = ? AND listing_id = ?').get(currentUserId, row.id);
-    isSaved = !!saved;
-  }
-
+function serializeListing(doc, savedSet = new Set()) {
+  const obj = doc.toJSON();
   return {
-    ...row,
-    rules,
-    amenities,
-    images,
-    is_saved: isSaved
+    ...obj,
+    is_saved: savedSet.has(obj.id)
   };
 }
 
 // GET /api/listings
-router.get('/', optionalAuth, (req, res) => {
-  const {
-    search,
-    minPrice,
-    maxPrice,
-    roomType,
-    petFriendly,
-    furnished,
-    privateBath,
-    verifiedLandlord,
-    utilitiesIncluded,
-    vibe,
-    moveIn
-  } = req.query;
+router.get(
+  '/',
+  optionalAuth,
+  asyncHandler(async (req, res) => {
+    const {
+      search,
+      minPrice,
+      maxPrice,
+      roomType,
+      petFriendly,
+      furnished,
+      privateBath,
+      verifiedLandlord,
+      utilitiesIncluded,
+      vibe,
+      moveIn
+    } = req.query;
 
-  let query = 'SELECT * FROM listings WHERE 1=1';
-  const params = [];
+    const filter = {};
+    const andConditions = [];
 
-  if (search && search.trim()) {
-    const term = `%${search.trim().toLowerCase()}%`;
-    query += ' AND (LOWER(title) LIKE ? OR LOWER(location) LIKE ? OR LOWER(address) LIKE ? OR LOWER(description) LIKE ?)';
-    params.push(term, term, term, term);
-  }
-
-  if (minPrice) {
-    const min = parseInt(minPrice, 10);
-    if (!isNaN(min)) {
-      query += ' AND price >= ?';
-      params.push(min);
+    if (search && search.trim()) {
+      const regex = new RegExp(escapeRegex(search.trim()), 'i');
+      andConditions.push({
+        $or: [
+          { title: regex },
+          { location: regex },
+          { address: regex },
+          { neighborhood: regex },
+          { description: regex }
+        ]
+      });
     }
-  }
 
-  if (maxPrice) {
-    const max = parseInt(maxPrice, 10);
-    if (!isNaN(max)) {
-      query += ' AND price <= ?';
-      params.push(max);
+    if (minPrice !== undefined && minPrice !== '') {
+      const min = Number.parseInt(minPrice, 10);
+      if (!Number.isNaN(min)) {
+        filter.price = { ...filter.price, $gte: min };
+      }
     }
-  }
 
-  if (roomType && roomType !== 'All' && roomType !== 'Any') {
-    query += ' AND room_type = ?';
-    params.push(roomType);
-  }
+    if (maxPrice !== undefined && maxPrice !== '') {
+      const max = Number.parseInt(maxPrice, 10);
+      if (!Number.isNaN(max)) {
+        filter.price = { ...filter.price, $lte: max };
+      }
+    }
 
-  if (petFriendly === 'true' || petFriendly === '1') {
-    query += ' AND pet_friendly = 1';
-  }
+    if (roomType && roomType !== 'All' && roomType !== 'Any') {
+      filter.room_type = roomType;
+    }
 
-  if (furnished === 'true' || furnished === '1') {
-    query += ' AND furnished = 1';
-  }
+    if (petFriendly === 'true' || petFriendly === '1') {
+      filter.pet_friendly = true;
+    }
 
-  if (privateBath === 'true' || privateBath === '1') {
-    query += ' AND (private_bath = 1 OR bathrooms = ?)';
-    params.push('Private Bath');
-  }
+    if (furnished === 'true' || furnished === '1') {
+      filter.furnished = true;
+    }
 
-  if (verifiedLandlord === 'true' || verifiedLandlord === '1') {
-    query += ' AND verified_landlord = 1';
-  }
+    if (privateBath === 'true' || privateBath === '1') {
+      andConditions.push({
+        $or: [{ private_bath: true }, { bathrooms: 'Private Bath' }]
+      });
+    }
 
-  if (utilitiesIncluded === 'true' || utilitiesIncluded === '1') {
-    query += ' AND utilities_included = 1';
-  }
+    if (verifiedLandlord === 'true' || verifiedLandlord === '1') {
+      filter.verified_landlord = true;
+    }
 
-  if (vibe && vibe.trim()) {
-    query += ' AND LOWER(vibe) LIKE ?';
-    params.push(`%${vibe.trim().toLowerCase()}%`);
-  }
+    if (utilitiesIncluded === 'true' || utilitiesIncluded === '1') {
+      filter.utilities_included = true;
+    }
 
-  if (moveIn) {
-    query += ' AND (move_in_date IS NULL OR move_in_date <= ?)';
-    params.push(moveIn);
-  }
+    if (vibe && vibe.trim()) {
+      const vibeList = vibe
+        .split(',')
+        .map((v) => v.trim())
+        .filter(Boolean);
+      if (vibeList.length > 0) {
+        filter.vibe = {
+          $in: vibeList.map((v) => new RegExp(escapeRegex(v), 'i'))
+        };
+      }
+    }
 
-  query += ' ORDER BY id DESC';
+    if (moveIn && moveIn.trim()) {
+      andConditions.push({
+        $or: [
+          { move_in_date: { $lte: moveIn.trim() } },
+          { move_in_date: 'Immediate' },
+          { move_in_date: null },
+          { move_in_date: '' }
+        ]
+      });
+    }
 
-  const rows = db.prepare(query).all(...params);
-  const currentUserId = req.user ? req.user.id : null;
-  const listings = rows.map((r) => formatListing(r, currentUserId));
+    if (andConditions.length > 0) {
+      filter.$and = andConditions;
+    }
 
-  res.json({
-    total: listings.length,
-    listings
-  });
-});
+    const docs = await Listing.find(filter).sort({ created_at: -1, _id: -1 });
+
+    let savedSet = new Set();
+    if (req.user) {
+      const savedDocs = await SavedListing.find({ user_id: req.user.id }).select('listing_id');
+      savedSet = new Set(savedDocs.map((s) => s.listing_id.toString()));
+    }
+
+    const listings = docs.map((doc) => serializeListing(doc, savedSet));
+
+    res.json({
+      total: listings.length,
+      listings
+    });
+  })
+);
+
+// GET /api/listings/mine (User's posted listings)
+router.get(
+  '/mine',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const docs = await Listing.find({ user_id: req.user.id }).sort({ created_at: -1 });
+    const listings = docs.map((doc) => serializeListing(doc));
+    res.json({
+      total: listings.length,
+      listings
+    });
+  })
+);
 
 // GET /api/listings/:id
-router.get('/:id', optionalAuth, (req, res) => {
-  const row = db.prepare('SELECT * FROM listings WHERE id = ?').get(req.params.id);
-  if (!row) {
-    return res.status(404).json({ error: 'Listing not found.' });
-  }
+router.get(
+  '/:id',
+  optionalAuth,
+  asyncHandler(async (req, res) => {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ error: 'Invalid listing ID.' });
+    }
 
-  const currentUserId = req.user ? req.user.id : null;
-  return res.json(formatListing(row, currentUserId));
-});
+    const doc = await Listing.findById(req.params.id);
+    if (!doc) {
+      return res.status(404).json({ error: 'Listing not found.' });
+    }
 
-// POST /api/listings (Create a new listing)
-router.post('/', requireAuth, (req, res) => {
-  const {
-    title,
-    description,
-    price,
-    deposit,
-    utilities_est,
-    address,
-    location,
-    neighborhood,
-    room_type,
-    bathrooms,
-    bedrooms,
-    furnished,
-    pet_friendly,
-    private_bath,
-    utilities_included,
-    move_in_date,
-    vibe,
-    min_lease,
-    rules,
-    amenities,
-    images
-  } = req.body;
+    const savedSet = new Set();
+    if (req.user) {
+      const saved = await SavedListing.findOne({
+        user_id: req.user.id,
+        listing_id: doc._id
+      });
+      if (saved) savedSet.add(doc._id.toString());
+    }
 
-  if (!title || !title.trim()) {
-    return res.status(400).json({ error: 'Listing title is required.' });
-  }
-  if (!address || !address.trim()) {
-    return res.status(400).json({ error: 'Street address is required.' });
-  }
-  if (!price || isNaN(Number(price))) {
-    return res.status(400).json({ error: 'Valid monthly rent price is required.' });
-  }
+    return res.json(serializeListing(doc, savedSet));
+  })
+);
 
-  const user = db.prepare('SELECT name, avatar FROM users WHERE id = ?').get(req.user.id);
-  const hostName = user ? user.name : req.user.name || 'Verified Member';
-  const hostAvatar = user && user.avatar ? user.avatar : `https://ui-avatars.com/api/?name=${encodeURIComponent(hostName)}&background=0F5132&color=fff`;
+// POST /api/listings
+router.post(
+  '/',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const {
+      title,
+      description,
+      price,
+      deposit,
+      utilities_est,
+      address,
+      location,
+      neighborhood,
+      room_type,
+      bathrooms,
+      bedrooms,
+      furnished,
+      pet_friendly,
+      private_bath,
+      utilities_included,
+      move_in_date,
+      vibe,
+      min_lease,
+      rules,
+      amenities,
+      images
+    } = req.body;
 
-  // Default images if not provided
-  let photoList = Array.isArray(images) && images.length > 0 ? images : [
-    'https://images.unsplash.com/photo-1522708323590-d24dbb6b0267?auto=format&fit=crop&w=800&q=80',
-    'https://images.unsplash.com/photo-1502672260266-1c1ef2d93688?auto=format&fit=crop&w=400&q=80',
-    'https://images.unsplash.com/photo-1560448204-e02f11c3d0e2?auto=format&fit=crop&w=400&q=80'
-  ];
+    if (!title || !title.trim()) {
+      return res.status(400).json({ error: 'Listing title is required.' });
+    }
+    if (!address || !address.trim()) {
+      return res.status(400).json({ error: 'Street address is required.' });
+    }
+    if (price === undefined || price === null || Number.isNaN(Number(price)) || Number(price) <= 0) {
+      return res.status(400).json({ error: 'Valid monthly rent price is required.' });
+    }
 
-  let rulesList = Array.isArray(rules) && rules.length > 0 ? rules : [
-    'No Smoking Indoors',
-    'Quiet Hours after 10 PM',
-    'Respectful of shared spaces'
-  ];
+    const user = await User.findById(req.user.id).select('name avatar');
+    const hostName = user ? user.name : req.user.name || 'Verified Member';
+    const hostAvatar =
+      user && user.avatar
+        ? user.avatar
+        : `https://ui-avatars.com/api/?name=${encodeURIComponent(
+            hostName
+          )}&background=0F5132&color=fff`;
 
-  let amenitiesList = Array.isArray(amenities) && amenities.length > 0 ? amenities : [
-    'High-Speed Wi-Fi',
-    'Central AC',
-    'Fully Equipped Kitchen'
-  ];
+    const sanitizedImages = Array.isArray(images)
+      ? images.map((u) => String(u || '').trim()).filter(isValidImageUrl)
+      : [];
 
-  const stmt = db.prepare(`
-    INSERT INTO listings (
-      title, description, price, deposit, utilities_est, location, address, neighborhood,
-      room_type, bathrooms, bedrooms, furnished, pet_friendly, private_bath,
-      utilities_included, verified_landlord, move_in_date, vibe, cleanliness,
-      schedule, lifestyle, match_score, min_lease, rules, amenities, images,
-      host_name, host_avatar, host_details, user_id
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
+    if (Array.isArray(images) && images.length > 0 && sanitizedImages.length === 0) {
+      return res.status(400).json({ error: 'Please provide valid image URLs (http/https or uploaded file).' });
+    }
 
-  const result = stmt.run(
-    title.trim(),
-    description ? description.trim() : 'Newly listed space with great lighting and convenient subway transit.',
-    Number(price),
-    deposit ? Number(deposit) : Number(price),
-    utilities_est || '~$50/mo',
-    location || address.split(',')[1]?.trim() || 'New York, NY',
-    address.trim(),
-    neighborhood || 'New York',
-    room_type || 'Private Room',
-    bathrooms || 'Shared Bath',
-    bedrooms ? Number(bedrooms) : 1,
-    furnished ? 1 : 0,
-    pet_friendly ? 1 : 0,
-    private_bath || bathrooms === 'Private Bath' ? 1 : 0,
-    utilities_included ? 1 : 0,
-    1,
-    move_in_date || 'Immediate',
-    vibe || 'Social & Friendly',
-    '5/5 (Immaculate)',
-    'Flexible',
-    'Quiet & Professional',
-    95,
-    min_lease || '6 months',
-    JSON.stringify(rulesList),
-    JSON.stringify(amenitiesList),
-    JSON.stringify(photoList),
-    hostName,
-    hostAvatar,
-    'Verified Host • New Member',
-    req.user.id
-  );
+    const photoList =
+      sanitizedImages.length > 0
+        ? sanitizedImages
+        : [
+            'https://images.unsplash.com/photo-1522708323590-d24dbb6b0267?auto=format&fit=crop&w=800&q=80',
+            'https://images.unsplash.com/photo-1502672260266-1c1ef2d93688?auto=format&fit=crop&w=400&q=80',
+            'https://images.unsplash.com/photo-1560448204-e02f11c3d0e2?auto=format&fit=crop&w=400&q=80'
+          ];
 
-  const newId = Number(result.lastInsertRowid);
-  const newListing = db.prepare('SELECT * FROM listings WHERE id = ?').get(newId);
+    const rulesList =
+      Array.isArray(rules) && rules.length > 0
+        ? rules
+        : ['No Smoking Indoors', 'Quiet Hours after 10 PM', 'Respectful of shared spaces'];
 
-  return res.status(201).json({
-    message: 'Listing published successfully!',
-    listing: formatListing(newListing, req.user.id)
-  });
-});
+    const amenitiesList =
+      Array.isArray(amenities) && amenities.length > 0
+        ? amenities
+        : ['High-Speed Wi-Fi', 'Central AC', 'Fully Equipped Kitchen'];
+
+    const addressParts = address.split(',');
+    const derivedLocation =
+      (location && location.trim()) ||
+      (addressParts.length > 1 ? addressParts.slice(1).join(',').trim() : 'New York, NY');
+
+    const parsedDeposit =
+      deposit !== undefined &&
+      deposit !== '' &&
+      deposit !== null &&
+      !Number.isNaN(Number(deposit)) &&
+      Number(deposit) >= 0
+        ? Number(deposit)
+        : Number(price);
+
+    const created = await Listing.create({
+      title: title.trim(),
+      description:
+        description && description.trim()
+          ? description.trim()
+          : 'Newly listed space with great lighting and convenient subway transit.',
+      price: Number(price),
+      deposit: parsedDeposit,
+      utilities_est: utilities_est || '~₹400/mo',
+      location: derivedLocation,
+      address: address.trim(),
+      neighborhood: neighborhood || derivedLocation.split(',')[0].trim() || 'New York',
+      room_type: room_type || 'Private Room',
+      bathrooms: bathrooms || 'Shared Bath',
+      bedrooms: bedrooms ? Number(bedrooms) : 1,
+      furnished: furnished !== undefined ? Boolean(furnished) : true,
+      pet_friendly: Boolean(pet_friendly),
+      private_bath: Boolean(private_bath || bathrooms === 'Private Bath'),
+      utilities_included: Boolean(utilities_included),
+      verified_landlord: req.user.role === 'admin',
+      move_in_date: move_in_date || 'Immediate',
+      vibe: vibe || 'Social & Friendly',
+      cleanliness: '5/5 (Immaculate)',
+      schedule: 'Flexible',
+      lifestyle: 'Quiet & Professional',
+      match_score: 95,
+      min_lease: min_lease || '6 months',
+      rules: rulesList,
+      amenities: amenitiesList,
+      images: photoList,
+      host_name: hostName,
+      host_avatar: hostAvatar,
+      host_details: 'Verified Host • New Member',
+      user_id: req.user.id
+    });
+
+    return res.status(201).json({
+      message: 'Listing published successfully!',
+      listing: serializeListing(created)
+    });
+  })
+);
+
+// PATCH /api/listings/:id
+router.patch(
+  '/:id',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ error: 'Invalid listing ID.' });
+    }
+
+    const listing = await Listing.findById(req.params.id);
+    if (!listing) {
+      return res.status(404).json({ error: 'Listing not found.' });
+    }
+
+    if (!listing.user_id || listing.user_id.toString() !== req.user.id) {
+      return res.status(403).json({ error: 'Not authorized to update this listing.' });
+    }
+
+    const { title, price, deposit, address, move_in_date, description, room_type, bathrooms } = req.body;
+    if (title !== undefined) {
+      if (!String(title).trim()) {
+        return res.status(400).json({ error: 'Listing title cannot be empty.' });
+      }
+      listing.title = String(title).trim();
+    }
+    if (address !== undefined) {
+      if (!String(address).trim()) {
+        return res.status(400).json({ error: 'Street address cannot be empty.' });
+      }
+      listing.address = String(address).trim();
+    }
+    if (price !== undefined) {
+      const priceNum = Number(price);
+      if (Number.isNaN(priceNum) || priceNum <= 0) {
+        return res.status(400).json({ error: 'Monthly rent must be greater than 0.' });
+      }
+      listing.price = priceNum;
+    }
+    if (deposit !== undefined) {
+      const depNum = Number(deposit);
+      if (Number.isNaN(depNum) || depNum < 0) {
+        return res.status(400).json({ error: 'Security deposit cannot be negative.' });
+      }
+      listing.deposit = depNum;
+    }
+    if (move_in_date !== undefined) listing.move_in_date = move_in_date || 'Immediate';
+    if (description !== undefined) listing.description = String(description).trim();
+    if (room_type !== undefined) listing.room_type = room_type;
+    if (bathrooms !== undefined) {
+      listing.bathrooms = bathrooms;
+      listing.private_bath = bathrooms === 'Private Bath';
+    }
+
+    await listing.save();
+    return res.json({
+      message: 'Listing updated successfully!',
+      listing: serializeListing(listing)
+    });
+  })
+);
+
+// DELETE /api/listings/:id
+router.delete(
+  '/:id',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ error: 'Invalid listing ID.' });
+    }
+
+    const listing = await Listing.findById(req.params.id);
+    if (!listing) {
+      return res.status(404).json({ error: 'Listing not found.' });
+    }
+
+    if (!listing.user_id || listing.user_id.toString() !== req.user.id) {
+      return res.status(403).json({ error: 'Not authorized to delete this listing.' });
+    }
+
+    await deleteUnreferencedUploads(listing.images, listing._id);
+
+    await Promise.all([
+      SavedListing.deleteMany({ listing_id: listing._id }),
+      Booking.deleteMany({ listing_id: listing._id }),
+      Message.deleteMany({ listing_id: listing._id }),
+      Review.deleteMany({ listing_id: listing._id }),
+      Listing.deleteOne({ _id: listing._id })
+    ]);
+
+    return res.json({ message: 'Listing deleted successfully.' });
+  })
+);
 
 module.exports = router;
